@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mini-engine"
+version = "0.1.0"
+description = "A small PyTorch LLM inference engine for Qwen models"
+requires-python = ">=3.10"
+dependencies = [
+    "torch",
+    "transformers",
+    "safetensors",
+    "huggingface_hub",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
