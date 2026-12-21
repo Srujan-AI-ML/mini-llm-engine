@@ -1,6 +1,6 @@
-# Cell 2: Qwen2 architecture with KV cache and offset-aware causal masking
+# Cell 2: Qwen2 architecture with v0.1 SimpleKVCache and v0.2 PagedKVCache continuous batching
 import math
-from typing import Optional, Tuple
+from typing import List, Optional, Tuple
 
 import torch
 import torch.nn as nn
@@ -8,6 +8,27 @@ import torch.nn.functional as F
 
 from mini_engine.cache import SimpleKVCache
 from mini_engine.config import ModelConfig
+from mini_engine.paged_cache import PagedBatchMetadata, PagedKVCache
+
+
+def _build_causal_mask(
+    seq_len: int, past_len: int, dtype: torch.dtype, device: torch.device
+) -> Optional[torch.Tensor]:
+    if seq_len <= 1:
+        return None
+    total_len = past_len + seq_len
+    mask = torch.zeros((seq_len, total_len), dtype=dtype, device=device)
+    future_mask = torch.triu(
+        torch.full(
+            (seq_len, seq_len),
+            fill_value=torch.finfo(dtype).min,
+            dtype=dtype,
+            device=device,
+        ),
+        diagonal=1,
+    )
+    mask[:, past_len:] = future_mask
+    return mask[None, None, :, :]
 
 
 class Qwen2RMSNorm(nn.Module):
@@ -127,7 +148,6 @@ class Qwen2Attention(nn.Module):
         cos, sin = position_embeddings
         q, k = apply_rotary_pos_emb(q, k, cos, sin)
 
-        # Store compact KV heads BEFORE repeat_kv
         if kv_cache is not None:
             k, v = kv_cache.update(self.layer_idx, k, v)
 
@@ -145,6 +165,80 @@ class Qwen2Attention(nn.Module):
             attn_output.transpose(1, 2)
             .contiguous()
             .reshape(batch_size, seq_len, self.num_heads * self.head_dim)
+        )
+        return self.o_proj(attn_output)
+
+    def forward_paged(
+        self,
+        hidden_states: torch.Tensor,
+        position_embeddings: Tuple[torch.Tensor, torch.Tensor],
+        paged_cache: PagedKVCache,
+        batch_meta: PagedBatchMetadata,
+    ) -> torch.Tensor:
+        """
+        Packed ragged attention over a mixed prefill/decode batch.
+        hidden_states shape: (1, total_tokens, hidden_size)
+        """
+        total_tokens = hidden_states.shape[1]
+
+        q = (
+            self.q_proj(hidden_states)
+            .view(1, total_tokens, self.num_heads, self.head_dim)
+            .transpose(1, 2)
+        )
+        k = (
+            self.k_proj(hidden_states)
+            .view(1, total_tokens, self.num_kv_heads, self.head_dim)
+            .transpose(1, 2)
+        )
+        v = (
+            self.v_proj(hidden_states)
+            .view(1, total_tokens, self.num_kv_heads, self.head_dim)
+            .transpose(1, 2)
+        )
+
+        cos, sin = position_embeddings
+        q, k = apply_rotary_pos_emb(q, k, cos, sin)
+
+        outputs: List[torch.Tensor] = []
+        offset = 0
+        for seq_id, q_len, past_len in zip(
+            batch_meta.seq_ids, batch_meta.query_lens, batch_meta.past_lens
+        ):
+            q_i = q[:, :, offset : offset + q_len, :]
+            k_i = k[:, :, offset : offset + q_len, :]
+            v_i = v[:, :, offset : offset + q_len, :]
+            offset += q_len
+
+            k_full, v_full = paged_cache.append_and_gather(
+                seq_id=seq_id,
+                layer_idx=self.layer_idx,
+                k=k_i,
+                v=v_i,
+                start_pos=past_len,
+            )
+            k_full = repeat_kv(k_full, self.num_kv_groups)
+            v_full = repeat_kv(v_full, self.num_kv_groups)
+
+            attn_weights = torch.matmul(q_i, k_full.transpose(2, 3)) * self.scaling
+            if q_len > 1:
+                mask = _build_causal_mask(
+                    seq_len=q_len,
+                    past_len=past_len,
+                    dtype=q_i.dtype,
+                    device=q_i.device,
+                )
+                if mask is not None:
+                    attn_weights = attn_weights + mask
+
+            attn_weights = F.softmax(attn_weights, dim=-1, dtype=torch.float32).to(q_i.dtype)
+            outputs.append(torch.matmul(attn_weights, v_full))
+
+        attn_output = torch.cat(outputs, dim=2)
+        attn_output = (
+            attn_output.transpose(1, 2)
+            .contiguous()
+            .reshape(1, total_tokens, self.num_heads * self.head_dim)
         )
         return self.o_proj(attn_output)
 
@@ -199,6 +293,29 @@ class Qwen2DecoderLayer(nn.Module):
         hidden_states = residual + hidden_states
         return hidden_states
 
+    def forward_paged(
+        self,
+        hidden_states: torch.Tensor,
+        position_embeddings: Tuple[torch.Tensor, torch.Tensor],
+        paged_cache: PagedKVCache,
+        batch_meta: PagedBatchMetadata,
+    ) -> torch.Tensor:
+        residual = hidden_states
+        hidden_states = self.input_layernorm(hidden_states)
+        hidden_states = self.self_attn.forward_paged(
+            hidden_states=hidden_states,
+            position_embeddings=position_embeddings,
+            paged_cache=paged_cache,
+            batch_meta=batch_meta,
+        )
+        hidden_states = residual + hidden_states
+
+        residual = hidden_states
+        hidden_states = self.post_attention_layernorm(hidden_states)
+        hidden_states = self.mlp(hidden_states)
+        hidden_states = residual + hidden_states
+        return hidden_states
+
 
 class Qwen2Model(nn.Module):
     def __init__(self, config: ModelConfig):
@@ -212,25 +329,6 @@ class Qwen2Model(nn.Module):
         self.rotary_emb = Qwen2RotaryEmbedding(
             head_dim=config.head_dim, rope_theta=config.rope_theta
         )
-
-    def _build_causal_mask(
-        self, seq_len: int, past_len: int, dtype: torch.dtype, device: torch.device
-    ) -> Optional[torch.Tensor]:
-        if seq_len <= 1:
-            return None
-        total_len = past_len + seq_len
-        mask = torch.zeros((seq_len, total_len), dtype=dtype, device=device)
-        future_mask = torch.triu(
-            torch.full(
-                (seq_len, seq_len),
-                fill_value=torch.finfo(dtype).min,
-                dtype=dtype,
-                device=device,
-            ),
-            diagonal=1,
-        )
-        mask[:, past_len:] = future_mask
-        return mask[None, None, :, :]
 
     def forward(
         self,
@@ -252,7 +350,7 @@ class Qwen2Model(nn.Module):
 
         hidden_states = self.embed_tokens(input_ids)
         position_embeddings = self.rotary_emb(hidden_states, position_ids)
-        causal_mask = self._build_causal_mask(
+        causal_mask = _build_causal_mask(
             seq_len=seq_len,
             past_len=past_len,
             dtype=hidden_states.dtype,
@@ -265,6 +363,26 @@ class Qwen2Model(nn.Module):
                 position_embeddings=position_embeddings,
                 attention_mask=causal_mask,
                 kv_cache=kv_cache,
+            )
+
+        return self.norm(hidden_states)
+
+    def forward_paged(
+        self,
+        input_ids: torch.Tensor,
+        position_ids: torch.Tensor,
+        paged_cache: PagedKVCache,
+        batch_meta: PagedBatchMetadata,
+    ) -> torch.Tensor:
+        hidden_states = self.embed_tokens(input_ids)
+        position_embeddings = self.rotary_emb(hidden_states, position_ids)
+
+        for layer in self.layers:
+            hidden_states = layer.forward_paged(
+                hidden_states=hidden_states,
+                position_embeddings=position_embeddings,
+                paged_cache=paged_cache,
+                batch_meta=batch_meta,
             )
 
         return self.norm(hidden_states)
@@ -292,3 +410,25 @@ class Qwen2ForCausalLM(nn.Module):
         if last_token_only:
             hidden_states = hidden_states[:, -1:, :]
         return self.lm_head(hidden_states)
+
+    def forward_paged(
+        self,
+        input_ids: torch.Tensor,
+        position_ids: torch.Tensor,
+        paged_cache: PagedKVCache,
+        batch_meta: PagedBatchMetadata,
+    ) -> torch.Tensor:
+        """Returns logits of shape (num_sequences, vocab_size) for the last token of each sequence."""
+        hidden_states = self.model.forward_paged(
+            input_ids=input_ids,
+            position_ids=position_ids,
+            paged_cache=paged_cache,
+            batch_meta=batch_meta,
+        )
+        last_indices: List[int] = []
+        cursor = 0
+        for q_len in batch_meta.query_lens:
+            cursor += q_len
+            last_indices.append(cursor - 1)
+        last_hidden = hidden_states[0, last_indices, :]
+        return self.lm_head(last_hidden)
