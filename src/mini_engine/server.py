@@ -10,13 +10,14 @@ from typing import Any, AsyncIterator, Deque, Dict, List, Optional
 import uuid
 
 from fastapi import FastAPI, Request
-from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
 from pydantic import BaseModel, Field
 import torch
 from transformers import AutoTokenizer
 import uvicorn
 
 from mini_engine.config import DEFAULT_MODEL_DIR, DEFAULT_MODEL_ID
+from mini_engine.chat_ui import CHAT_UI_HTML
 from mini_engine.dashboard import DASHBOARD_HTML
 from mini_engine.engine import EngineConfig, LLMEngine, RequestLimitError, StepOutput
 from mini_engine.paged_cache import OutOfKVCacheMemoryError
@@ -197,7 +198,7 @@ def create_app(
         finally:
             await driver.stop()
 
-    app = FastAPI(title="mini-engine OpenAI API", version="0.3.0", lifespan=lifespan)
+    app = FastAPI(title="mini-engine OpenAI API", version="1.0.0", lifespan=lifespan)
     app.state.driver = driver
     app.state.model_name = model_name
 
@@ -208,6 +209,14 @@ def create_app(
     @app.get("/metrics")
     async def metrics() -> Dict[str, Any]:
         return {"status": "ok", "model": model_name, **driver.stats(include_history=True)}
+
+    @app.get("/", include_in_schema=False)
+    async def root_redirect() -> RedirectResponse:
+        return RedirectResponse(url="/chat")
+
+    @app.get("/chat", response_class=HTMLResponse)
+    async def chat_ui() -> HTMLResponse:
+        return HTMLResponse(content=CHAT_UI_HTML)
 
     @app.get("/dashboard", response_class=HTMLResponse)
     async def dashboard() -> HTMLResponse:

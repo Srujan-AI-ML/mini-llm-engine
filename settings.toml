@@ -1,0 +1,28 @@
+# mini-engine v1.0 settings file
+[model]
+# Supported Qwen2.5 sizes:
+#   "Qwen/Qwen2.5-0.5B-Instruct"  (~0.9 GB FP16, Apache-2.0)
+#   "Qwen/Qwen2.5-1.5B-Instruct"  (~2.9 GB FP16, Apache-2.0)
+#   "Qwen/Qwen2.5-3B-Instruct"    (~5.8 GB FP16, Qwen Research License)
+#   "Qwen/Qwen2.5-7B-Instruct"    (~14.2 GB FP16, Apache-2.0 - needs >16 GB VRAM)
+model_id = "Qwen/Qwen2.5-3B-Instruct"
+models_root = "/kaggle/working/models"
+device = "cuda:0"
+dtype = "float16"
+
+[engine]
+max_active_requests = 8
+max_waiting_requests = 32
+max_prompt_tokens = 2048
+max_new_tokens_limit = 1024
+block_size = 16
+# Set num_kv_blocks = 0 for automatic sizing based on free GPU VRAM
+num_kv_blocks = 0
+gpu_memory_utilization = 0.85
+enable_prefix_caching = true
+eviction_policy = "lru"   # "lru" or "lfu"
+chunked_prefill_size = 128
+
+[server]
+host = "0.0.0.0"
+port = 8000

@@ -1,12 +1,11 @@
-# Cell 1: Package metadata and v0.2 server dependencies
 [build-system]
 requires = ["setuptools>=61.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "mini-engine"
-version = "0.2.0"
-description = "A small PyTorch LLM inference engine for Qwen models"
+version = "1.0.0"
+description = "A small PyTorch LLM inference engine for Qwen2.5 models"
 requires-python = ">=3.10"
 dependencies = [
     "torch",
@@ -17,6 +16,9 @@ dependencies = [
     "uvicorn",
     "httpx",
 ]
+
+[project.scripts]
+mini-engine = "mini_engine.app_cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
