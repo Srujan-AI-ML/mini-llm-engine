@@ -1,3 +1,4 @@
+# Cell 2: Qwen2 architecture with KV cache and offset-aware causal masking
 import math
 from typing import Optional, Tuple
 
@@ -5,6 +6,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from mini_engine.cache import SimpleKVCache
 from mini_engine.config import ModelConfig
 
 
@@ -35,7 +37,6 @@ class Qwen2RotaryEmbedding(nn.Module):
     def forward(
         self, x: torch.Tensor, position_ids: torch.Tensor
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        # position_ids: (batch, seq_len)
         inv_freq_expanded = (
             self.inv_freq[None, :, None].float().expand(position_ids.shape[0], -1, 1)
         )
@@ -57,9 +58,6 @@ def rotate_half(x: torch.Tensor) -> torch.Tensor:
 def apply_rotary_pos_emb(
     q: torch.Tensor, k: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    # q: (batch, num_heads, seq_len, head_dim)
-    # k: (batch, num_kv_heads, seq_len, head_dim)
-    # cos, sin: (batch, 1, seq_len, head_dim)
     cos = cos.unsqueeze(1)
     sin = sin.unsqueeze(1)
     q_embed = (q * cos) + (rotate_half(q) * sin)
@@ -78,8 +76,9 @@ def repeat_kv(hidden_states: torch.Tensor, n_rep: int) -> torch.Tensor:
 
 
 class Qwen2Attention(nn.Module):
-    def __init__(self, config: ModelConfig):
+    def __init__(self, config: ModelConfig, layer_idx: int = 0):
         super().__init__()
+        self.layer_idx = layer_idx
         self.hidden_size = config.hidden_size
         self.num_heads = config.num_attention_heads
         self.num_kv_heads = config.num_key_value_heads
@@ -87,7 +86,6 @@ class Qwen2Attention(nn.Module):
         self.num_kv_groups = self.num_heads // self.num_kv_heads
         self.scaling = 1.0 / math.sqrt(self.head_dim)
 
-        # Qwen2 uses bias=True on Q, K, V projections and bias=False on O projection
         self.q_proj = nn.Linear(
             self.hidden_size, self.num_heads * self.head_dim, bias=True
         )
@@ -106,23 +104,33 @@ class Qwen2Attention(nn.Module):
         hidden_states: torch.Tensor,
         position_embeddings: Tuple[torch.Tensor, torch.Tensor],
         attention_mask: Optional[torch.Tensor] = None,
+        kv_cache: Optional[SimpleKVCache] = None,
     ) -> torch.Tensor:
         batch_size, seq_len, _ = hidden_states.shape
 
-        q = self.q_proj(hidden_states).view(
-            batch_size, seq_len, self.num_heads, self.head_dim
-        ).transpose(1, 2)
-        k = self.k_proj(hidden_states).view(
-            batch_size, seq_len, self.num_kv_heads, self.head_dim
-        ).transpose(1, 2)
-        v = self.v_proj(hidden_states).view(
-            batch_size, seq_len, self.num_kv_heads, self.head_dim
-        ).transpose(1, 2)
+        q = (
+            self.q_proj(hidden_states)
+            .view(batch_size, seq_len, self.num_heads, self.head_dim)
+            .transpose(1, 2)
+        )
+        k = (
+            self.k_proj(hidden_states)
+            .view(batch_size, seq_len, self.num_kv_heads, self.head_dim)
+            .transpose(1, 2)
+        )
+        v = (
+            self.v_proj(hidden_states)
+            .view(batch_size, seq_len, self.num_kv_heads, self.head_dim)
+            .transpose(1, 2)
+        )
 
         cos, sin = position_embeddings
         q, k = apply_rotary_pos_emb(q, k, cos, sin)
 
-        # Expand KV heads to match Q heads for Grouped-Query Attention
+        # Store compact KV heads BEFORE repeat_kv
+        if kv_cache is not None:
+            k, v = kv_cache.update(self.layer_idx, k, v)
+
         k = repeat_kv(k, self.num_kv_groups)
         v = repeat_kv(v, self.num_kv_groups)
 
@@ -159,10 +167,10 @@ class Qwen2MLP(nn.Module):
 
 
 class Qwen2DecoderLayer(nn.Module):
-    def __init__(self, config: ModelConfig):
+    def __init__(self, config: ModelConfig, layer_idx: int = 0):
         super().__init__()
         self.input_layernorm = Qwen2RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-        self.self_attn = Qwen2Attention(config)
+        self.self_attn = Qwen2Attention(config, layer_idx=layer_idx)
         self.post_attention_layernorm = Qwen2RMSNorm(
             config.hidden_size, eps=config.rms_norm_eps
         )
@@ -173,6 +181,7 @@ class Qwen2DecoderLayer(nn.Module):
         hidden_states: torch.Tensor,
         position_embeddings: Tuple[torch.Tensor, torch.Tensor],
         attention_mask: Optional[torch.Tensor] = None,
+        kv_cache: Optional[SimpleKVCache] = None,
     ) -> torch.Tensor:
         residual = hidden_states
         hidden_states = self.input_layernorm(hidden_states)
@@ -180,6 +189,7 @@ class Qwen2DecoderLayer(nn.Module):
             hidden_states=hidden_states,
             position_embeddings=position_embeddings,
             attention_mask=attention_mask,
+            kv_cache=kv_cache,
         )
         hidden_states = residual + hidden_states
 
@@ -196,7 +206,7 @@ class Qwen2Model(nn.Module):
         self.config = config
         self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size)
         self.layers = nn.ModuleList(
-            [Qwen2DecoderLayer(config) for _ in range(config.num_hidden_layers)]
+            [Qwen2DecoderLayer(config, layer_idx=i) for i in range(config.num_hidden_layers)]
         )
         self.norm = Qwen2RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.rotary_emb = Qwen2RotaryEmbedding(
@@ -204,25 +214,38 @@ class Qwen2Model(nn.Module):
         )
 
     def _build_causal_mask(
-        self, seq_len: int, dtype: torch.dtype, device: torch.device
+        self, seq_len: int, past_len: int, dtype: torch.dtype, device: torch.device
     ) -> Optional[torch.Tensor]:
         if seq_len <= 1:
             return None
-        mask = torch.full(
-            (seq_len, seq_len), fill_value=torch.finfo(dtype).min, dtype=dtype, device=device
+        total_len = past_len + seq_len
+        mask = torch.zeros((seq_len, total_len), dtype=dtype, device=device)
+        future_mask = torch.triu(
+            torch.full(
+                (seq_len, seq_len),
+                fill_value=torch.finfo(dtype).min,
+                dtype=dtype,
+                device=device,
+            ),
+            diagonal=1,
         )
-        mask = torch.triu(mask, diagonal=1)
+        mask[:, past_len:] = future_mask
         return mask[None, None, :, :]
 
     def forward(
         self,
         input_ids: torch.Tensor,
         position_ids: Optional[torch.Tensor] = None,
+        kv_cache: Optional[SimpleKVCache] = None,
     ) -> torch.Tensor:
         batch_size, seq_len = input_ids.shape
+        past_len = kv_cache.seq_len if kv_cache is not None else 0
+
         if position_ids is None:
             position_ids = (
-                torch.arange(seq_len, device=input_ids.device, dtype=torch.long)
+                torch.arange(
+                    past_len, past_len + seq_len, device=input_ids.device, dtype=torch.long
+                )
                 .unsqueeze(0)
                 .expand(batch_size, -1)
             )
@@ -230,7 +253,10 @@ class Qwen2Model(nn.Module):
         hidden_states = self.embed_tokens(input_ids)
         position_embeddings = self.rotary_emb(hidden_states, position_ids)
         causal_mask = self._build_causal_mask(
-            seq_len=seq_len, dtype=hidden_states.dtype, device=hidden_states.device
+            seq_len=seq_len,
+            past_len=past_len,
+            dtype=hidden_states.dtype,
+            device=hidden_states.device,
         )
 
         for layer in self.layers:
@@ -238,6 +264,7 @@ class Qwen2Model(nn.Module):
                 hidden_states=hidden_states,
                 position_embeddings=position_embeddings,
                 attention_mask=causal_mask,
+                kv_cache=kv_cache,
             )
 
         return self.norm(hidden_states)
@@ -256,6 +283,12 @@ class Qwen2ForCausalLM(nn.Module):
         self,
         input_ids: torch.Tensor,
         position_ids: Optional[torch.Tensor] = None,
+        kv_cache: Optional[SimpleKVCache] = None,
+        last_token_only: bool = False,
     ) -> torch.Tensor:
-        hidden_states = self.model(input_ids=input_ids, position_ids=position_ids)
+        hidden_states = self.model(
+            input_ids=input_ids, position_ids=position_ids, kv_cache=kv_cache
+        )
+        if last_token_only:
+            hidden_states = hidden_states[:, -1:, :]
         return self.lm_head(hidden_states)
