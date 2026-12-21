@@ -45,13 +45,8 @@ def test_sampler_greedy_temperature_and_top_p():
 
 
 @pytest.fixture(scope="module")
-def engine_bundle():
-    tokenizer = AutoTokenizer.from_pretrained(DEFAULT_MODEL_DIR)
-    model = load_qwen2_model(DEFAULT_MODEL_DIR, device="cuda:0", dtype=torch.float16)
-    yield model, tokenizer
-    del model
-    gc.collect()
-    torch.cuda.empty_cache()
+def engine_bundle(qwen_model_bundle):
+    return qwen_model_bundle
 
 
 @torch.no_grad()

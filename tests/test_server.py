@@ -15,13 +15,8 @@ from mini_engine.weights import load_qwen2_model
 
 
 @pytest.fixture(scope="module")
-def model_and_tokenizer():
-    tokenizer = AutoTokenizer.from_pretrained(DEFAULT_MODEL_DIR)
-    model = load_qwen2_model(DEFAULT_MODEL_DIR, device="cuda:0", dtype=torch.float16)
-    yield model, tokenizer
-    del model
-    gc.collect()
-    torch.cuda.empty_cache()
+def model_and_tokenizer(qwen_model_bundle):
+    return qwen_model_bundle
 
 
 def _parse_sse_text(lines) -> tuple[str, str | None, bool]:

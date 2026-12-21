@@ -1,21 +1,23 @@
-# Cell 3: OpenAI-compatible FastAPI server with SSE streaming, cancellation, and OOM handling
+# Cell 2: OpenAI-compatible FastAPI server v0.3 with /metrics, /dashboard, and v0.3 flags
 import argparse
 import asyncio
+from collections import deque
 from contextlib import asynccontextmanager
 import json
 import threading
 import time
-from typing import Any, AsyncIterator, Dict, List, Optional
+from typing import Any, AsyncIterator, Deque, Dict, List, Optional
 import uuid
 
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 import torch
 from transformers import AutoTokenizer
 import uvicorn
 
 from mini_engine.config import DEFAULT_MODEL_DIR, DEFAULT_MODEL_ID
+from mini_engine.dashboard import DASHBOARD_HTML
 from mini_engine.engine import EngineConfig, LLMEngine, RequestLimitError, StepOutput
 from mini_engine.paged_cache import OutOfKVCacheMemoryError
 from mini_engine.sampler import SamplingParams
@@ -51,6 +53,20 @@ def _openai_error(status_code: int, message: str, err_type: str, code: str) -> J
     )
 
 
+def _gpu_memory_stats(device: torch.device) -> Dict[str, float]:
+    if device.type != "cuda" or not torch.cuda.is_available():
+        return {"gpu_allocated_mb": 0.0, "gpu_reserved_mb": 0.0, "gpu_total_mb": 0.0}
+    idx = device.index if device.index is not None else 0
+    allocated = torch.cuda.memory_allocated(idx) / (1024**2)
+    reserved = torch.cuda.memory_reserved(idx) / (1024**2)
+    total = torch.cuda.get_device_properties(idx).total_memory / (1024**2)
+    return {
+        "gpu_allocated_mb": round(allocated, 1),
+        "gpu_reserved_mb": round(reserved, 1),
+        "gpu_total_mb": round(total, 1),
+    }
+
+
 class AsyncEngineDriver:
     """Runs LLMEngine.step() in a background thread and routes StepOutputs to per-request asyncio queues."""
 
@@ -61,11 +77,15 @@ class AsyncEngineDriver:
         self._wakeup: Optional[asyncio.Event] = None
         self._task: Optional[asyncio.Task] = None
         self._running = False
+        self._started_at = time.perf_counter()
+        self._history: Deque[Dict[str, Any]] = deque(maxlen=60)
+        self._last_sample_ts: float = 0.0
 
     def start(self) -> None:
         if self._running:
             return
         self._running = True
+        self._started_at = time.perf_counter()
         self._wakeup = asyncio.Event()
         self._task = asyncio.create_task(self._worker_loop())
 
@@ -108,13 +128,37 @@ class AsyncEngineDriver:
         with self._lock:
             self._queues.pop(request_id, None)
 
-    def stats(self) -> dict:
+    def _record_history_locked(self, snap: Dict[str, Any], force: bool = False) -> None:
+        now = time.perf_counter()
+        if force or (now - self._last_sample_ts) >= 0.5:
+            self._last_sample_ts = now
+            self._history.append(
+                {
+                    "t": round(now - self._started_at, 1),
+                    "active_requests": snap["active_requests"],
+                    "decode_tok_per_s": snap["decode_tok_per_s"],
+                    "prefix_cache_hit_rate_pct": snap["prefix_cache_hit_rate_pct"],
+                    "kv_cache_occupancy_pct": snap["kv_cache_occupancy_pct"],
+                }
+            )
+
+    def stats(self, include_history: bool = False) -> Dict[str, Any]:
         with self._lock:
-            return self.engine.stats()
+            snap = self.engine.stats()
+            snap["kv_pool_mb"] = round(self.engine.kv_cache.memory_bytes() / (1024**2), 1)
+            snap["uptime_s"] = round(time.perf_counter() - self._started_at, 1)
+            snap.update(_gpu_memory_stats(self.engine.device))
+            self._record_history_locked(snap, force=(len(self._history) == 0))
+            if include_history:
+                snap["history"] = list(self._history)
+            return snap
 
     def _step_locked(self) -> List[StepOutput]:
         with self._lock:
-            return self.engine.step()
+            outs = self.engine.step()
+            snap = self.engine.stats()
+            self._record_history_locked(snap, force=False)
+            return outs
 
     async def _worker_loop(self) -> None:
         assert self._wakeup is not None
@@ -136,7 +180,6 @@ class AsyncEngineDriver:
                     q = self._queues.get(out.request_id)
                     if q is not None:
                         q.put_nowait(out)
-            # Yield control so FastAPI can flush SSE chunks and accept new requests
             await asyncio.sleep(0)
 
 
@@ -154,13 +197,21 @@ def create_app(
         finally:
             await driver.stop()
 
-    app = FastAPI(title="mini-engine OpenAI API", version="0.2.0", lifespan=lifespan)
+    app = FastAPI(title="mini-engine OpenAI API", version="0.3.0", lifespan=lifespan)
     app.state.driver = driver
     app.state.model_name = model_name
 
     @app.get("/health")
     async def health() -> Dict[str, Any]:
-        return {"status": "ok", "model": model_name, **driver.stats()}
+        return {"status": "ok", "model": model_name, **driver.stats(include_history=False)}
+
+    @app.get("/metrics")
+    async def metrics() -> Dict[str, Any]:
+        return {"status": "ok", "model": model_name, **driver.stats(include_history=True)}
+
+    @app.get("/dashboard", response_class=HTMLResponse)
+    async def dashboard() -> HTMLResponse:
+        return HTMLResponse(content=DASHBOARD_HTML)
 
     @app.get("/v1/models")
     async def list_models() -> Dict[str, Any]:
@@ -223,7 +274,6 @@ def create_app(
             async def event_stream() -> AsyncIterator[str]:
                 finished = False
                 try:
-                    # Initial role chunk (OpenAI convention)
                     first_chunk = {
                         "id": completion_id,
                         "object": "chat.completion.chunk",
@@ -288,6 +338,12 @@ def create_app(
                                         "finish_reason": out.finish_reason or "stop",
                                     }
                                 ],
+                                "usage": {
+                                    "prompt_tokens": out.prompt_tokens,
+                                    "completion_tokens": out.completion_tokens,
+                                    "total_tokens": out.prompt_tokens + out.completion_tokens,
+                                    "cached_prefix_tokens": out.cached_prefix_tokens,
+                                },
                             }
                             yield f"data: {json.dumps(final_chunk)}\n\n"
                             finished = True
@@ -307,6 +363,7 @@ def create_app(
         finish_reason = "stop"
         prompt_tokens = len(prompt_ids)
         completion_tokens = 0
+        cached_prefix_tokens = 0
         finished = False
 
         try:
@@ -334,6 +391,7 @@ def create_app(
                     finish_reason = out.finish_reason or "stop"
                     prompt_tokens = out.prompt_tokens
                     completion_tokens = out.completion_tokens
+                    cached_prefix_tokens = out.cached_prefix_tokens
                     finished = True
                     break
         finally:
@@ -361,6 +419,7 @@ def create_app(
                 "prompt_tokens": prompt_tokens,
                 "completion_tokens": completion_tokens,
                 "total_tokens": prompt_tokens + completion_tokens,
+                "cached_prefix_tokens": cached_prefix_tokens,
             },
         }
 
@@ -368,7 +427,7 @@ def create_app(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="mini-engine v0.2 OpenAI-compatible Server")
+    parser = argparse.ArgumentParser(description="mini-engine v0.3 OpenAI-compatible Server")
     parser.add_argument("--model-dir", type=str, default=str(DEFAULT_MODEL_DIR))
     parser.add_argument("--model-name", type=str, default=DEFAULT_MODEL_ID)
     parser.add_argument("--device", type=str, default="cuda:0")
@@ -380,6 +439,9 @@ def main() -> None:
     parser.add_argument("--max-new-tokens-limit", type=int, default=1024)
     parser.add_argument("--block-size", type=int, default=16)
     parser.add_argument("--num-kv-blocks", type=int, default=256)
+    parser.add_argument("--eviction-policy", type=str, choices=["lru", "lfu"], default="lru")
+    parser.add_argument("--chunked-prefill-size", type=int, default=128)
+    parser.add_argument("--disable-prefix-caching", action="store_true")
     args = parser.parse_args()
 
     print(f"Loading model from {args.model_dir} on {args.device}...")
@@ -392,10 +454,14 @@ def main() -> None:
         max_new_tokens_limit=args.max_new_tokens_limit,
         block_size=args.block_size,
         num_kv_blocks=args.num_kv_blocks,
+        enable_prefix_caching=not args.disable_prefix_caching,
+        eviction_policy=args.eviction_policy,
+        chunked_prefill_size=args.chunked_prefill_size if args.chunked_prefill_size > 0 else None,
     )
     engine = LLMEngine(model, tokenizer, config=engine_cfg, device=args.device)
     app = create_app(engine, model_name=args.model_name)
 
+    print(f"Dashboard available at http://{args.host}:{args.port}/dashboard")
     uvicorn.run(app, host=args.host, port=args.port)
 
 

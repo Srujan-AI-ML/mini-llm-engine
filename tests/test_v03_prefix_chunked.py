@@ -85,13 +85,8 @@ def test_lru_vs_lfu_eviction_policy():
 
 
 @pytest.fixture(scope="module")
-def loaded_model():
-    tokenizer = AutoTokenizer.from_pretrained(DEFAULT_MODEL_DIR)
-    model = load_qwen2_model(DEFAULT_MODEL_DIR, device="cuda:0", dtype=torch.float16)
-    yield model, tokenizer
-    del model
-    gc.collect()
-    torch.cuda.empty_cache()
+def loaded_model(qwen_model_bundle):
+    return qwen_model_bundle
 
 
 @torch.no_grad()
