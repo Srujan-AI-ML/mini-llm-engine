@@ -1,4 +1,4 @@
-# Cell 5: One-command unified CLI (`mini-engine serve | chat | loadtest | models`)
+# Cell 4: Unified v1.0 CLI (`mini-engine serve | chat | loadtest | benchmark | models`)
 import argparse
 import asyncio
 import json
@@ -10,6 +10,7 @@ import torch
 from transformers import AutoTokenizer
 import uvicorn
 
+from mini_engine.benchmark import benchmark_mini_engine, environment_summary, print_markdown_table
 from mini_engine.cli import ChatSession, TextGenerator
 from mini_engine.config import ModelConfig
 from mini_engine.engine import LLMEngine
@@ -68,6 +69,8 @@ def _cmd_serve(args: argparse.Namespace) -> None:
         settings.eviction_policy = args.eviction_policy
     if args.num_kv_blocks is not None:
         settings.num_kv_blocks = args.num_kv_blocks
+    if args.api_key is not None:
+        settings.api_key = args.api_key.strip() or None
 
     model_dir = ensure_model_downloaded(settings)
     model_cfg = ModelConfig.from_json(model_dir / "config.json")
@@ -76,12 +79,18 @@ def _cmd_serve(args: argparse.Namespace) -> None:
     print(
         f"Starting mini-engine v1.0 | model={settings.model_id} | device={settings.device} | "
         f"kv_blocks={engine_cfg.num_kv_blocks}x{engine_cfg.block_size} | "
-        f"eviction={engine_cfg.eviction_policy} | chunked_prefill={engine_cfg.chunked_prefill_size}"
+        f"eviction={engine_cfg.eviction_policy} | chunked_prefill={engine_cfg.chunked_prefill_size} | "
+        f"auth={'ON' if settings.api_key else 'OFF'}"
     )
     tokenizer = AutoTokenizer.from_pretrained(model_dir)
     model = load_qwen2_model(model_dir, device=settings.device, dtype=settings.torch_dtype())
     engine = LLMEngine(model, tokenizer, config=engine_cfg, device=settings.device)
-    app = create_app(engine, model_name=settings.model_id)
+    app = create_app(
+        engine,
+        model_name=settings.model_id,
+        cors_origins=settings.cors_origins,
+        api_key=settings.api_key,
+    )
 
     print(f"Interactive Chat UI : http://{settings.host}:{settings.port}/chat")
     print(f"Live Dashboard      : http://{settings.host}:{settings.port}/dashboard")
@@ -146,6 +155,32 @@ def _cmd_loadtest(args: argparse.Namespace) -> None:
     print(json.dumps(report.__dict__, indent=2))
 
 
+def _cmd_benchmark(args: argparse.Namespace) -> None:
+    env = environment_summary(args.device)
+    print("Environment:", json.dumps(env))
+    rows = []
+    for model_id in args.models:
+        rows.extend(
+            benchmark_mini_engine(
+                model_id=model_id,
+                device=args.device,
+                policies=args.policies,
+                num_kv_blocks=args.kv_blocks,
+                num_agents=args.agents,
+                turns_per_agent=args.turns,
+                noise_requests=args.noise,
+                max_tokens=args.max_tokens,
+            )
+        )
+    print()
+    print_markdown_table(rows)
+    if args.out:
+        out_path = Path(args.out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps({"environment": env, "results": rows}, indent=2))
+        print(f"\nSaved benchmark report to {out_path}")
+
+
 def main(argv: Optional[list[str]] = None) -> None:
     parser = argparse.ArgumentParser(
         prog="mini-engine",
@@ -163,6 +198,7 @@ def main(argv: Optional[list[str]] = None) -> None:
     p_serve.add_argument("--port", type=int, default=None)
     p_serve.add_argument("--eviction-policy", type=str, choices=["lru", "lfu"], default=None)
     p_serve.add_argument("--num-kv-blocks", type=int, default=None)
+    p_serve.add_argument("--api-key", type=str, default=None)
 
     p_chat = sub.add_parser("chat", help="Start terminal interactive chat")
     p_chat.add_argument("--config", type=str, default=None)
@@ -178,6 +214,17 @@ def main(argv: Optional[list[str]] = None) -> None:
     p_lt.add_argument("--noise", type=int, default=4)
     p_lt.add_argument("--max-tokens", type=int, default=24)
 
+    p_bm = sub.add_parser("benchmark", help="Run reproducible mini-engine benchmark")
+    p_bm.add_argument("--models", nargs="+", default=["Qwen/Qwen2.5-3B-Instruct"])
+    p_bm.add_argument("--policies", nargs="+", default=["lru", "lfu"])
+    p_bm.add_argument("--device", type=str, default="cuda:0")
+    p_bm.add_argument("--kv-blocks", type=int, default=96)
+    p_bm.add_argument("--agents", type=int, default=4)
+    p_bm.add_argument("--turns", type=int, default=3)
+    p_bm.add_argument("--noise", type=int, default=4)
+    p_bm.add_argument("--max-tokens", type=int, default=20)
+    p_bm.add_argument("--out", type=str, default="benchmarks/v1_0_results.json")
+
     args = parser.parse_args(argv)
     if args.command == "models":
         _cmd_models()
@@ -187,6 +234,8 @@ def main(argv: Optional[list[str]] = None) -> None:
         _cmd_chat(args)
     elif args.command == "loadtest":
         _cmd_loadtest(args)
+    elif args.command == "benchmark":
+        _cmd_benchmark(args)
 
 
 if __name__ == "__main__":

@@ -1,8 +1,9 @@
-# Cell 2: OpenAI-compatible FastAPI server v0.3 with /metrics, /dashboard, and v0.3 flags
+# Cell 2: Frontend-ready OpenAI-compatible FastAPI server v1.0 (CORS + optional API key auth)
 import argparse
 import asyncio
 from collections import deque
 from contextlib import asynccontextmanager
+import hmac
 import json
 import threading
 import time
@@ -10,14 +11,15 @@ from typing import Any, AsyncIterator, Deque, Dict, List, Optional
 import uuid
 
 from fastapi import FastAPI, Request
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
 from pydantic import BaseModel, Field
 import torch
 from transformers import AutoTokenizer
 import uvicorn
 
-from mini_engine.config import DEFAULT_MODEL_DIR, DEFAULT_MODEL_ID
 from mini_engine.chat_ui import CHAT_UI_HTML
+from mini_engine.config import DEFAULT_MODEL_DIR, DEFAULT_MODEL_ID
 from mini_engine.dashboard import DASHBOARD_HTML
 from mini_engine.engine import EngineConfig, LLMEngine, RequestLimitError, StepOutput
 from mini_engine.paged_cache import OutOfKVCacheMemoryError
@@ -187,8 +189,11 @@ class AsyncEngineDriver:
 def create_app(
     engine: LLMEngine,
     model_name: str = DEFAULT_MODEL_ID,
+    cors_origins: Optional[List[str]] = None,
+    api_key: Optional[str] = None,
 ) -> FastAPI:
     driver = AsyncEngineDriver(engine)
+    expected_key = api_key.strip() if api_key else None
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -199,16 +204,33 @@ def create_app(
             await driver.stop()
 
     app = FastAPI(title="mini-engine OpenAI API", version="1.0.0", lifespan=lifespan)
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=cors_origins if cors_origins is not None else ["*"],
+        allow_credentials=False,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
     app.state.driver = driver
     app.state.model_name = model_name
 
-    @app.get("/health")
-    async def health() -> Dict[str, Any]:
-        return {"status": "ok", "model": model_name, **driver.stats(include_history=False)}
-
-    @app.get("/metrics")
-    async def metrics() -> Dict[str, Any]:
-        return {"status": "ok", "model": model_name, **driver.stats(include_history=True)}
+    def _verify_auth(request: Request) -> Optional[JSONResponse]:
+        if not expected_key:
+            return None
+        auth_header = request.headers.get("authorization", "")
+        token = ""
+        if auth_header.lower().startswith("bearer "):
+            token = auth_header[7:].strip()
+        else:
+            token = request.headers.get("x-api-key", "").strip()
+        if not token or not hmac.compare_digest(token, expected_key):
+            return _openai_error(
+                401,
+                "Invalid or missing API key. Pass 'Authorization: Bearer <key>'.",
+                "authentication_error",
+                "invalid_api_key",
+            )
+        return None
 
     @app.get("/", include_in_schema=False)
     async def root_redirect() -> RedirectResponse:
@@ -222,8 +244,27 @@ def create_app(
     async def dashboard() -> HTMLResponse:
         return HTMLResponse(content=DASHBOARD_HTML)
 
+    @app.get("/health")
+    async def health() -> Dict[str, Any]:
+        return {
+            "status": "ok",
+            "model": model_name,
+            "auth_required": bool(expected_key),
+            **driver.stats(include_history=False),
+        }
+
+    @app.get("/metrics")
+    async def metrics(request: Request):
+        err = _verify_auth(request)
+        if err is not None:
+            return err
+        return {"status": "ok", "model": model_name, **driver.stats(include_history=True)}
+
     @app.get("/v1/models")
-    async def list_models() -> Dict[str, Any]:
+    async def list_models(request: Request):
+        err = _verify_auth(request)
+        if err is not None:
+            return err
         return {
             "object": "list",
             "data": [
@@ -237,12 +278,19 @@ def create_app(
         }
 
     @app.post("/v1/requests/{request_id}/cancel")
-    async def cancel_request_endpoint(request_id: str) -> Dict[str, Any]:
+    async def cancel_request_endpoint(request_id: str, request: Request):
+        err = _verify_auth(request)
+        if err is not None:
+            return err
         cancelled = driver.cancel(request_id)
         return {"request_id": request_id, "cancelled": cancelled}
 
     @app.post("/v1/chat/completions")
     async def chat_completions(body: ChatCompletionRequest, request: Request):
+        err = _verify_auth(request)
+        if err is not None:
+            return err
+
         if not body.messages:
             return _openai_error(
                 400, "messages cannot be empty.", "invalid_request_error", "empty_messages"
@@ -436,7 +484,7 @@ def create_app(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="mini-engine v0.3 OpenAI-compatible Server")
+    parser = argparse.ArgumentParser(description="mini-engine v1.0 OpenAI-compatible Server")
     parser.add_argument("--model-dir", type=str, default=str(DEFAULT_MODEL_DIR))
     parser.add_argument("--model-name", type=str, default=DEFAULT_MODEL_ID)
     parser.add_argument("--device", type=str, default="cuda:0")
@@ -451,9 +499,9 @@ def main() -> None:
     parser.add_argument("--eviction-policy", type=str, choices=["lru", "lfu"], default="lru")
     parser.add_argument("--chunked-prefill-size", type=int, default=128)
     parser.add_argument("--disable-prefix-caching", action="store_true")
+    parser.add_argument("--api-key", type=str, default=None)
     args = parser.parse_args()
 
-    print(f"Loading model from {args.model_dir} on {args.device}...")
     tokenizer = AutoTokenizer.from_pretrained(args.model_dir)
     model = load_qwen2_model(args.model_dir, device=args.device, dtype=torch.float16)
     engine_cfg = EngineConfig(
@@ -468,9 +516,7 @@ def main() -> None:
         chunked_prefill_size=args.chunked_prefill_size if args.chunked_prefill_size > 0 else None,
     )
     engine = LLMEngine(model, tokenizer, config=engine_cfg, device=args.device)
-    app = create_app(engine, model_name=args.model_name)
-
-    print(f"Dashboard available at http://{args.host}:{args.port}/dashboard")
+    app = create_app(engine, model_name=args.model_name, api_key=args.api_key)
     uvicorn.run(app, host=args.host, port=args.port)
 
 

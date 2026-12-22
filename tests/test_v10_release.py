@@ -131,3 +131,54 @@ def test_second_qwen_size_05b_runs_end_to_end():
         del engine, model
         gc.collect()
         torch.cuda.empty_cache()
+
+
+def test_cors_and_bearer_api_key_auth(qwen_model_bundle):
+    model, tokenizer = qwen_model_bundle
+    engine = LLMEngine(model, tokenizer, config=EngineConfig(num_kv_blocks=64), device="cuda:0")
+    app = create_app(
+        engine,
+        model_name="qwen2.5-auth-test",
+        cors_origins=["*"],
+        api_key="test-secret-key",
+    )
+
+    with TestClient(app) as client:
+        # 1. CORS preflight for external frontend
+        pre = client.options(
+            "/v1/chat/completions",
+            headers={
+                "Origin": "https://my-antigravity-site.example",
+                "Access-Control-Request-Method": "POST",
+                "Access-Control-Request-Headers": "Authorization,Content-Type",
+            },
+        )
+        assert pre.status_code == 200
+        assert pre.headers.get("access-control-allow-origin") == "*"
+
+        # 2. /health remains open for Online/Offline frontend status badge
+        h = client.get("/health")
+        assert h.status_code == 200
+        assert h.json()["auth_required"] is True
+
+        # 3. Protected endpoints reject missing/wrong keys with 401
+        assert client.get("/v1/models").status_code == 401
+        assert client.get("/metrics").status_code == 401
+        assert client.get("/v1/models", headers={"Authorization": "Bearer wrong"}).status_code == 401
+        assert (
+            client.post(
+                "/v1/chat/completions",
+                json={"messages": [{"role": "user", "content": "Hi"}], "max_tokens": 4},
+            ).status_code
+            == 401
+        )
+
+        # 4. Valid Bearer token succeeds
+        ok_models = client.get(
+            "/v1/models", headers={"Authorization": "Bearer test-secret-key"}
+        )
+        assert ok_models.status_code == 200
+        ok_metrics = client.get(
+            "/metrics", headers={"X-API-Key": "test-secret-key"}
+        )
+        assert ok_metrics.status_code == 200

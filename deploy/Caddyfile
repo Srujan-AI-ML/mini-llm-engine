@@ -1,0 +1,7 @@
+# Automatic HTTPS reverse proxy for mini-engine (supports SSE streaming)
+# Replace api.yourdomain.com with your domain pointed at your GPU server.
+api.yourdomain.com {
+    reverse_proxy 127.0.0.1:8000 {
+        flush_interval -1
+    }
+}

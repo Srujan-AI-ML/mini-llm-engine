@@ -1,8 +1,8 @@
-# Cell 2: TOML settings loader, multi-Qwen registry, and GPU memory guardrails
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+import os
 from pathlib import Path
 import tomllib
-from typing import Dict, Optional
+from typing import Dict, List, Optional
 
 import torch
 
@@ -28,7 +28,7 @@ SUPPORTED_QWEN_MODELS: Dict[str, ModelSpec] = {
         model_id="Qwen/Qwen2.5-0.5B-Instruct",
         approx_fp16_gb=0.95,
         license_name="Apache-2.0",
-        notes="Ultra-fast, tiny VRAM footprint; great for quick tests",
+        notes="Ultra-fast, tiny VRAM footprint; great for quick tests & speculative draft",
     ),
     "Qwen/Qwen2.5-1.5B-Instruct": ModelSpec(
         model_id="Qwen/Qwen2.5-1.5B-Instruct",
@@ -64,7 +64,7 @@ class AppSettings:
     max_prompt_tokens: int = 2048
     max_new_tokens_limit: int = 1024
     block_size: int = 16
-    num_kv_blocks: int = 0  # 0 = auto-size from GPU VRAM
+    num_kv_blocks: int = 0
     gpu_memory_utilization: float = 0.85
     enable_prefix_caching: bool = True
     eviction_policy: EvictionPolicy = "lru"
@@ -72,6 +72,8 @@ class AppSettings:
 
     host: str = "0.0.0.0"
     port: int = 8000
+    cors_origins: List[str] = field(default_factory=lambda: ["*"])
+    api_key: Optional[str] = None
 
     @classmethod
     def from_toml(cls, path: str | Path) -> "AppSettings":
@@ -87,6 +89,16 @@ class AppSettings:
         eviction = str(e.get("eviction_policy", "lru")).lower()
         if eviction not in ("lru", "lfu"):
             raise ValueError(f"Invalid eviction_policy in settings: {eviction!r}")
+
+        raw_origins = s.get("cors_origins", ["*"])
+        if isinstance(raw_origins, list):
+            cors_origins = [str(o) for o in raw_origins]
+        else:
+            cors_origins = [str(raw_origins)]
+
+        file_key = str(s.get("api_key", "")).strip()
+        env_key = os.environ.get("MINI_ENGINE_API_KEY", "").strip()
+        api_key = env_key or file_key or None
 
         return cls(
             model_id=str(m.get("model_id", DEFAULT_MODEL_ID)),
@@ -106,6 +118,8 @@ class AppSettings:
             chunked_prefill_size=chunk_size,
             host=str(s.get("host", "0.0.0.0")),
             port=int(s.get("port", 8000)),
+            cors_origins=cors_origins,
+            api_key=api_key,
         )
 
     def torch_dtype(self) -> torch.dtype:
@@ -175,10 +189,6 @@ def plan_kv_blocks_for_gpu(
     requested_blocks: int = 0,
     max_auto_blocks: int = 1024,
 ) -> int:
-    """
-    Validate that the model + KV cache fit in `available_vram_bytes` and return
-    the safe number of KV blocks to allocate.
-    """
     weights_bytes = estimate_weights_bytes(config, dtype=dtype)
     headroom_bytes = int(activation_headroom_gb * (1024**3))
     usable_bytes = int(available_vram_bytes * gpu_memory_utilization)
@@ -208,7 +218,6 @@ def plan_kv_blocks_for_gpu(
 
 
 def ensure_model_downloaded(settings: AppSettings) -> Path:
-    """Download model locally if config.json or safetensors are not already present."""
     model_dir = settings.resolved_model_dir()
     if (model_dir / "config.json").exists() and list(model_dir.glob("*.safetensors")):
         return model_dir
@@ -216,7 +225,6 @@ def ensure_model_downloaded(settings: AppSettings) -> Path:
 
 
 def build_engine_config(settings: AppSettings, model_config: ModelConfig) -> EngineConfig:
-    """Create a validated EngineConfig, auto-sizing KV blocks to the target GPU."""
     dtype = settings.torch_dtype()
     dev = torch.device(settings.device)
     if dev.type == "cuda" and torch.cuda.is_available():
