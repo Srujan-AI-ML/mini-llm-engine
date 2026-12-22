@@ -1,4 +1,5 @@
-# Cell 2: Qwen2 architecture with v0.1 SimpleKVCache and v0.2 PagedKVCache continuous batching
+# Cell 2: Qwen2 architecture with optional custom Triton RMSNorm, SwiGLU, and Paged Decode Attention
+from dataclasses import dataclass
 import math
 from typing import List, Optional, Tuple
 
@@ -9,6 +10,23 @@ import torch.nn.functional as F
 from mini_engine.cache import SimpleKVCache
 from mini_engine.config import ModelConfig
 from mini_engine.paged_cache import PagedBatchMetadata, PagedKVCache
+from mini_engine.triton_kernels import (
+    TRITON_AVAILABLE,
+    is_power_of_two,
+    triton_paged_decode_attention,
+    triton_rmsnorm,
+    triton_swiglu,
+)
+
+
+@dataclass
+class PagedDecodeContext:
+    """Precomputed GPU index tensors shared across all 36 layers during a pure decode step."""
+
+    write_blocks: torch.Tensor
+    write_offsets: torch.Tensor
+    block_tables: torch.Tensor
+    seq_lens: torch.Tensor
 
 
 def _build_causal_mask(
@@ -36,8 +54,11 @@ class Qwen2RMSNorm(nn.Module):
         super().__init__()
         self.weight = nn.Parameter(torch.ones(hidden_size))
         self.eps = eps
+        self.use_triton = TRITON_AVAILABLE
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.use_triton and TRITON_AVAILABLE and x.is_cuda and x.shape[-1] <= 8192:
+            return triton_rmsnorm(x, self.weight, self.eps)
         input_dtype = x.dtype
         x_fp32 = x.to(torch.float32)
         variance = x_fp32.pow(2).mean(dim=-1, keepdim=True)
@@ -106,6 +127,7 @@ class Qwen2Attention(nn.Module):
         self.head_dim = config.head_dim
         self.num_kv_groups = self.num_heads // self.num_kv_heads
         self.scaling = 1.0 / math.sqrt(self.head_dim)
+        self.use_triton = TRITON_AVAILABLE
 
         self.q_proj = nn.Linear(
             self.hidden_size, self.num_heads * self.head_dim, bias=True
@@ -174,10 +196,12 @@ class Qwen2Attention(nn.Module):
         position_embeddings: Tuple[torch.Tensor, torch.Tensor],
         paged_cache: PagedKVCache,
         batch_meta: PagedBatchMetadata,
+        decode_ctx: Optional[PagedDecodeContext] = None,
     ) -> torch.Tensor:
         """
         Packed ragged attention over a mixed prefill/decode batch.
-        hidden_states shape: (1, total_tokens, hidden_size)
+        When `decode_ctx` is provided (pure decode + Triton enabled), bypasses
+        Python loops, block-gather copies, and repeat_kv using the fused Triton kernel.
         """
         total_tokens = hidden_states.shape[1]
 
@@ -200,6 +224,26 @@ class Qwen2Attention(nn.Module):
         cos, sin = position_embeddings
         q, k = apply_rotary_pos_emb(q, k, cos, sin)
 
+        # Fast path: fused Triton Paged Decode Attention (zero gather copy, zero repeat_kv)
+        if decode_ctx is not None and self.use_triton and TRITON_AVAILABLE and q.is_cuda:
+            k_layer = paged_cache.k_blocks[self.layer_idx]
+            v_layer = paged_cache.v_blocks[self.layer_idx]
+            k_layer[decode_ctx.write_blocks, :, decode_ctx.write_offsets, :] = k[0].transpose(0, 1)
+            v_layer[decode_ctx.write_blocks, :, decode_ctx.write_offsets, :] = v[0].transpose(0, 1)
+
+            q_decode = q[0].transpose(0, 1).contiguous()  # (num_seqs, num_heads, head_dim)
+            attn_out = triton_paged_decode_attention(
+                q=q_decode,
+                k_cache=k_layer,
+                v_cache=v_layer,
+                block_tables=decode_ctx.block_tables,
+                seq_lens=decode_ctx.seq_lens,
+                scale=self.scaling,
+            )
+            attn_output = attn_out.reshape(1, total_tokens, self.num_heads * self.head_dim)
+            return self.o_proj(attn_output)
+
+        # General path: handles prefill, mixed prefill+decode, CPU, or Triton-off baseline
         outputs: List[torch.Tensor] = []
         offset = 0
         for seq_id, q_len, past_len in zip(
@@ -255,9 +299,14 @@ class Qwen2MLP(nn.Module):
         self.down_proj = nn.Linear(
             config.intermediate_size, config.hidden_size, bias=False
         )
+        self.use_triton = TRITON_AVAILABLE
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
+        gate = self.gate_proj(x)
+        up = self.up_proj(x)
+        if self.use_triton and TRITON_AVAILABLE and x.is_cuda:
+            return self.down_proj(triton_swiglu(gate, up))
+        return self.down_proj(F.silu(gate) * up)
 
 
 class Qwen2DecoderLayer(nn.Module):
@@ -299,6 +348,7 @@ class Qwen2DecoderLayer(nn.Module):
         position_embeddings: Tuple[torch.Tensor, torch.Tensor],
         paged_cache: PagedKVCache,
         batch_meta: PagedBatchMetadata,
+        decode_ctx: Optional[PagedDecodeContext] = None,
     ) -> torch.Tensor:
         residual = hidden_states
         hidden_states = self.input_layernorm(hidden_states)
@@ -307,6 +357,7 @@ class Qwen2DecoderLayer(nn.Module):
             position_embeddings=position_embeddings,
             paged_cache=paged_cache,
             batch_meta=batch_meta,
+            decode_ctx=decode_ctx,
         )
         hidden_states = residual + hidden_states
 
@@ -321,6 +372,7 @@ class Qwen2Model(nn.Module):
     def __init__(self, config: ModelConfig):
         super().__init__()
         self.config = config
+        self.use_triton = TRITON_AVAILABLE
         self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size)
         self.layers = nn.ModuleList(
             [Qwen2DecoderLayer(config, layer_idx=i) for i in range(config.num_hidden_layers)]
@@ -328,6 +380,46 @@ class Qwen2Model(nn.Module):
         self.norm = Qwen2RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.rotary_emb = Qwen2RotaryEmbedding(
             head_dim=config.head_dim, rope_theta=config.rope_theta
+        )
+
+    def _build_decode_context(
+        self,
+        paged_cache: PagedKVCache,
+        batch_meta: PagedBatchMetadata,
+        device: torch.device,
+    ) -> Optional[PagedDecodeContext]:
+        if (
+            not self.use_triton
+            or not TRITON_AVAILABLE
+            or device.type != "cuda"
+            or not is_power_of_two(paged_cache.block_size)
+            or not is_power_of_two(self.config.head_dim)
+            or not all(q == 1 for q in batch_meta.query_lens)
+        ):
+            return None
+
+        bs = paged_cache.block_size
+        seq_lens_list = [p + 1 for p in batch_meta.past_lens]
+        max_blocks = max((sl + bs - 1) // bs for sl in seq_lens_list)
+
+        bt_rows: List[List[int]] = []
+        write_blocks: List[int] = []
+        write_offsets: List[int] = []
+
+        for seq_id, past_len, sl in zip(
+            batch_meta.seq_ids, batch_meta.past_lens, seq_lens_list
+        ):
+            table = paged_cache.block_tables[seq_id]
+            used = (sl + bs - 1) // bs
+            bt_rows.append(table[:used] + [0] * (max_blocks - used))
+            write_blocks.append(table[past_len // bs])
+            write_offsets.append(past_len % bs)
+
+        return PagedDecodeContext(
+            write_blocks=torch.tensor(write_blocks, dtype=torch.long, device=device),
+            write_offsets=torch.tensor(write_offsets, dtype=torch.long, device=device),
+            block_tables=torch.tensor(bt_rows, dtype=torch.int32, device=device),
+            seq_lens=torch.tensor(seq_lens_list, dtype=torch.int32, device=device),
         )
 
     def forward(
@@ -376,6 +468,7 @@ class Qwen2Model(nn.Module):
     ) -> torch.Tensor:
         hidden_states = self.embed_tokens(input_ids)
         position_embeddings = self.rotary_emb(hidden_states, position_ids)
+        decode_ctx = self._build_decode_context(paged_cache, batch_meta, input_ids.device)
 
         for layer in self.layers:
             hidden_states = layer.forward_paged(
@@ -383,6 +476,7 @@ class Qwen2Model(nn.Module):
                 position_embeddings=position_embeddings,
                 paged_cache=paged_cache,
                 batch_meta=batch_meta,
+                decode_ctx=decode_ctx,
             )
 
         return self.norm(hidden_states)
@@ -396,6 +490,16 @@ class Qwen2ForCausalLM(nn.Module):
         self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
         if config.tie_word_embeddings:
             self.lm_head.weight = self.model.embed_tokens.weight
+
+    def set_use_triton(self, enabled: bool) -> None:
+        flag = bool(enabled and TRITON_AVAILABLE)
+        self.model.use_triton = flag
+        self.model.norm.use_triton = flag
+        for layer in self.model.layers:
+            layer.input_layernorm.use_triton = flag
+            layer.post_attention_layernorm.use_triton = flag
+            layer.self_attn.use_triton = flag
+            layer.mlp.use_triton = flag
 
     def forward(
         self,

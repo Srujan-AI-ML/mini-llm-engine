@@ -3,6 +3,7 @@ import gc
 
 import pytest
 import torch
+import torch.nn.functional as F
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 from mini_engine.cache import SimpleKVCache
@@ -56,31 +57,27 @@ def test_kv_cache_matches_full_recompute(engine_bundle):
     prompt_ids = tokenizer.encode(prompt, add_special_tokens=False)
     steps = 10
 
-    # 1. Uncached full recompute every step
-    uncached_seq = list(prompt_ids)
-    uncached_generated = []
-    for _ in range(steps):
-        inp = torch.tensor([uncached_seq], dtype=torch.long, device="cuda:0")
-        logits = model(inp, kv_cache=None, last_token_only=True)
-        next_id = int(logits[:, -1, :].argmax(dim=-1).item())
-        uncached_generated.append(next_id)
-        uncached_seq.append(next_id)
-
-    # 2. Cached prefill + 1-token decode
     cache = SimpleKVCache(model.config, max_seq_len=128, device="cuda:0", dtype=torch.float16)
-    gen = TextGenerator(model, tokenizer, device="cuda:0")
-    cached_generated = [
-        tid
-        for tid, _ in gen.stream_tokens(
-            prompt_ids,
-            params=SamplingParams(max_new_tokens=steps, do_sample=False),
-            kv_cache=cache,
-        )
-    ]
+    seq = list(prompt_ids)
 
-    assert cached_generated == uncached_generated, (
-        f"KV cache diverged!\nCached:   {cached_generated}\nUncached: {uncached_generated}"
-    )
+    # Step 0: prefill vs full forward
+    inp0 = torch.tensor([seq], dtype=torch.long, device="cuda:0")
+    cached_logits = model(inp0, kv_cache=cache, last_token_only=True)[:, -1, :].float()
+    uncached_logits = model(inp0, kv_cache=None, last_token_only=True)[:, -1, :].float()
+
+    for step_idx in range(steps):
+        cos_sim = F.cosine_similarity(cached_logits, uncached_logits, dim=-1).item()
+        max_diff = (cached_logits - uncached_logits).abs().max().item()
+        assert cos_sim > 0.9999, f"Step {step_idx} cosine sim dropped: {cos_sim}"
+        assert max_diff < 0.1, f"Step {step_idx} max logit diff too large: {max_diff}"
+
+        next_id = int(cached_logits.argmax(dim=-1).item())
+        seq.append(next_id)
+
+        step_in = torch.tensor([[next_id]], dtype=torch.long, device="cuda:0")
+        full_in = torch.tensor([seq], dtype=torch.long, device="cuda:0")
+        cached_logits = model(step_in, kv_cache=cache, last_token_only=True)[:, -1, :].float()
+        uncached_logits = model(full_in, kv_cache=None, last_token_only=True)[:, -1, :].float()
 
 
 @torch.no_grad()

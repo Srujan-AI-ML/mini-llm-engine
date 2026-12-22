@@ -41,6 +41,7 @@ class EngineConfig:
     enable_prefix_caching: bool = True
     eviction_policy: EvictionPolicy = "lru"
     chunked_prefill_size: Optional[int] = 128
+    use_triton: bool = True
 
 
 @dataclass
@@ -87,6 +88,8 @@ class LLMEngine:
         self.tokenizer = tokenizer
         self.config = config or EngineConfig()
         self.device = torch.device(device)
+        if hasattr(self.model, 'set_use_triton'):
+            self.model.set_use_triton(self.config.use_triton)
 
         if (
             self.config.chunked_prefill_size is not None
@@ -223,6 +226,7 @@ class LLMEngine:
             "prefix_cache_enabled": self.config.enable_prefix_caching,
             "eviction_policy": self.config.eviction_policy,
             "chunked_prefill_size": self.config.chunked_prefill_size,
+            "triton_enabled": bool(getattr(self.model.model, "use_triton", False)),
             "prefix_cache_hit_tokens": self.kv_cache.prefix_cache_hit_tokens,
             "prefix_cache_total_prompt_tokens": self.kv_cache.prefix_cache_total_prompt_tokens,
             "prefix_cache_hit_rate_pct": self.kv_cache.prefix_cache_hit_rate_pct,

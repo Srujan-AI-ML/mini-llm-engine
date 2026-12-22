@@ -1,0 +1,125 @@
+{
+  "combined_vram_gb": 6.78,
+  "results": [
+    {
+      "workload": "Python Code",
+      "mode": "standard_3b",
+      "gamma": 0,
+      "decode_tok_per_s": 23.7,
+      "speedup": 1.0,
+      "acceptance_rate_pct": null,
+      "tokens_per_target_pass": 1.0,
+      "target_passes": 80
+    },
+    {
+      "workload": "Python Code",
+      "mode": "spec_g2",
+      "gamma": 2,
+      "decode_tok_per_s": 28.5,
+      "speedup": 1.2,
+      "acceptance_rate_pct": 98.1,
+      "tokens_per_target_pass": 2.93,
+      "target_passes": 27
+    },
+    {
+      "workload": "Python Code",
+      "mode": "spec_g4",
+      "gamma": 4,
+      "decode_tok_per_s": 28.5,
+      "speedup": 1.2,
+      "acceptance_rate_pct": 88.4,
+      "tokens_per_target_pass": 4.39,
+      "target_passes": 18
+    },
+    {
+      "workload": "Python Code",
+      "mode": "spec_g6",
+      "gamma": 6,
+      "decode_tok_per_s": 29.5,
+      "speedup": 1.25,
+      "acceptance_rate_pct": 88.0,
+      "tokens_per_target_pass": 6.08,
+      "target_passes": 13
+    },
+    {
+      "workload": "Technical Q&A",
+      "mode": "standard_3b",
+      "gamma": 0,
+      "decode_tok_per_s": 23.7,
+      "speedup": 1.0,
+      "acceptance_rate_pct": null,
+      "tokens_per_target_pass": 1.0,
+      "target_passes": 80
+    },
+    {
+      "workload": "Technical Q&A",
+      "mode": "spec_g2",
+      "gamma": 2,
+      "decode_tok_per_s": 20.2,
+      "speedup": 0.85,
+      "acceptance_rate_pct": 51.9,
+      "tokens_per_target_pass": 2.03,
+      "target_passes": 39
+    },
+    {
+      "workload": "Technical Q&A",
+      "mode": "spec_g4",
+      "gamma": 4,
+      "decode_tok_per_s": 14.9,
+      "speedup": 0.63,
+      "acceptance_rate_pct": 33.1,
+      "tokens_per_target_pass": 2.32,
+      "target_passes": 34
+    },
+    {
+      "workload": "Technical Q&A",
+      "mode": "spec_g6",
+      "gamma": 6,
+      "decode_tok_per_s": 12.9,
+      "speedup": 0.54,
+      "acceptance_rate_pct": 29.1,
+      "tokens_per_target_pass": 2.72,
+      "target_passes": 29
+    },
+    {
+      "workload": "Creative Story",
+      "mode": "standard_3b",
+      "gamma": 0,
+      "decode_tok_per_s": 23.5,
+      "speedup": 1.0,
+      "acceptance_rate_pct": null,
+      "tokens_per_target_pass": 1.0,
+      "target_passes": 80
+    },
+    {
+      "workload": "Creative Story",
+      "mode": "spec_g2",
+      "gamma": 2,
+      "decode_tok_per_s": 19.0,
+      "speedup": 0.81,
+      "acceptance_rate_pct": 46.9,
+      "tokens_per_target_pass": 1.93,
+      "target_passes": 41
+    },
+    {
+      "workload": "Creative Story",
+      "mode": "spec_g4",
+      "gamma": 4,
+      "decode_tok_per_s": 14.3,
+      "speedup": 0.61,
+      "acceptance_rate_pct": 29.2,
+      "tokens_per_target_pass": 2.14,
+      "target_passes": 37
+    },
+    {
+      "workload": "Creative Story",
+      "mode": "spec_g6",
+      "gamma": 6,
+      "decode_tok_per_s": 11.5,
+      "speedup": 0.49,
+      "acceptance_rate_pct": 23.0,
+      "tokens_per_target_pass": 2.32,
+      "target_passes": 34
+    }
+  ]
+}
