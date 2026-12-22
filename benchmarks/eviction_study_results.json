@@ -1,0 +1,126 @@
+{
+  "gpu": "Tesla T4",
+  "model": "Qwen/Qwen2.5-3B-Instruct",
+  "results": [
+    {
+      "workload": "trace:hot_plus_noise",
+      "mode": "LRU",
+      "requests": 15,
+      "total_prompt_tokens": 135,
+      "cached_hit_tokens": 16,
+      "hit_rate_pct": 11.9,
+      "evictions": 22,
+      "wall_time_s": 0.0002,
+      "avg_prefill_ms": 0.0,
+      "decode_tok_per_s": 0.0
+    },
+    {
+      "workload": "trace:hot_plus_noise",
+      "mode": "LFU",
+      "requests": 15,
+      "total_prompt_tokens": 135,
+      "cached_hit_tokens": 48,
+      "hit_rate_pct": 35.6,
+      "evictions": 14,
+      "wall_time_s": 0.0001,
+      "avg_prefill_ms": 0.0,
+      "decode_tok_per_s": 0.0
+    },
+    {
+      "workload": "trace:phase_shift",
+      "mode": "LRU",
+      "requests": 18,
+      "total_prompt_tokens": 162,
+      "cached_hit_tokens": 120,
+      "hit_rate_pct": 74.1,
+      "evictions": 2,
+      "wall_time_s": 0.0001,
+      "avg_prefill_ms": 0.0,
+      "decode_tok_per_s": 0.0
+    },
+    {
+      "workload": "trace:phase_shift",
+      "mode": "LFU",
+      "requests": 18,
+      "total_prompt_tokens": 162,
+      "cached_hit_tokens": 40,
+      "hit_rate_pct": 24.7,
+      "evictions": 22,
+      "wall_time_s": 0.0001,
+      "avg_prefill_ms": 0.0,
+      "decode_tok_per_s": 0.0
+    },
+    {
+      "workload": "gpu3b:hot_plus_noise",
+      "mode": "NO_CACHE",
+      "requests": 12,
+      "total_prompt_tokens": 672,
+      "cached_hit_tokens": 0,
+      "hit_rate_pct": 0.0,
+      "evictions": 0,
+      "wall_time_s": 3.03,
+      "avg_prefill_ms": 66.24,
+      "decode_tok_per_s": 21.8
+    },
+    {
+      "workload": "gpu3b:hot_plus_noise",
+      "mode": "LRU",
+      "requests": 12,
+      "total_prompt_tokens": 672,
+      "cached_hit_tokens": 96,
+      "hit_rate_pct": 14.3,
+      "evictions": 24,
+      "wall_time_s": 3.05,
+      "avg_prefill_ms": 64.58,
+      "decode_tok_per_s": 21.6
+    },
+    {
+      "workload": "gpu3b:hot_plus_noise",
+      "mode": "LFU",
+      "requests": 12,
+      "total_prompt_tokens": 672,
+      "cached_hit_tokens": 240,
+      "hit_rate_pct": 35.7,
+      "evictions": 15,
+      "wall_time_s": 3.0,
+      "avg_prefill_ms": 63.35,
+      "decode_tok_per_s": 22.0
+    },
+    {
+      "workload": "gpu3b:phase_shift",
+      "mode": "NO_CACHE",
+      "requests": 13,
+      "total_prompt_tokens": 728,
+      "cached_hit_tokens": 0,
+      "hit_rate_pct": 0.0,
+      "evictions": 0,
+      "wall_time_s": 3.48,
+      "avg_prefill_ms": 66.43,
+      "decode_tok_per_s": 22.4
+    },
+    {
+      "workload": "gpu3b:phase_shift",
+      "mode": "LRU",
+      "requests": 13,
+      "total_prompt_tokens": 728,
+      "cached_hit_tokens": 480,
+      "hit_rate_pct": 65.9,
+      "evictions": 3,
+      "wall_time_s": 3.44,
+      "avg_prefill_ms": 61.34,
+      "decode_tok_per_s": 22.7
+    },
+    {
+      "workload": "gpu3b:phase_shift",
+      "mode": "LFU",
+      "requests": 13,
+      "total_prompt_tokens": 728,
+      "cached_hit_tokens": 192,
+      "hit_rate_pct": 26.4,
+      "evictions": 21,
+      "wall_time_s": 3.39,
+      "avg_prefill_ms": 63.1,
+      "decode_tok_per_s": 23.0
+    }
+  ]
+}
