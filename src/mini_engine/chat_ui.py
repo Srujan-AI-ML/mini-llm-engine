@@ -1,4 +1,4 @@
-# Cell 3: Built-in interactive streaming web chat UI served at /chat
+# Cell 1: Built-in interactive streaming web chat UI with Bearer API key support
 
 CHAT_UI_HTML = """<!DOCTYPE html>
 <html lang="en">
@@ -43,6 +43,10 @@ CHAT_UI_HTML = """<!DOCTYPE html>
     .controls label { color: var(--muted); display: flex; align-items: center; gap: 5px; }
     .controls input[type="number"] {
       width: 64px; padding: 4px 6px; border-radius: 6px;
+      border: 1px solid var(--border); background: var(--bg); color: var(--text);
+    }
+    .controls input[type="password"] {
+      width: 170px; padding: 4px 8px; border-radius: 6px;
       border: 1px solid var(--border); background: var(--bg); color: var(--text);
     }
     .btn {
@@ -100,6 +104,7 @@ CHAT_UI_HTML = """<!DOCTYPE html>
       <div class="sub" id="model-info">Connecting to engine...</div>
     </div>
     <div class="controls">
+      <label>API Key <input id="api-key" type="password" placeholder="Bearer token..." /></label>
       <label>Temp <input id="temp" type="number" step="0.1" min="0" max="2" value="0.7" /></label>
       <label>Max tokens <input id="max-tok" type="number" step="16" min="16" max="1024" value="256" /></label>
       <button class="btn" id="reset-btn" type="button">New Chat</button>
@@ -127,15 +132,23 @@ CHAT_UI_HTML = """<!DOCTYPE html>
     const sendBtn = document.getElementById("send-btn");
     const resetBtn = document.getElementById("reset-btn");
     const sysInput = document.getElementById("sys-prompt");
+    const apiKeyInput = document.getElementById("api-key");
     let history = [];
     let busy = false;
+
+    // Load & persist API key in browser localStorage (shared with /dashboard)
+    apiKeyInput.value = localStorage.getItem("mini_engine_api_key") || "";
+    apiKeyInput.addEventListener("input", () => {
+      localStorage.setItem("mini_engine_api_key", apiKeyInput.value.trim());
+    });
 
     async function loadModelInfo() {
       try {
         const res = await fetch("/health");
         const h = await res.json();
+        const authTxt = h.auth_required ? "Auth: ON" : "Auth: OFF";
         document.getElementById("model-info").textContent =
-          `Model: ${h.model} | Policy: ${(h.eviction_policy || "lru").toUpperCase()} | KV Blocks: ${h.kv_blocks_total}`;
+          `Model: ${h.model} | Policy: ${(h.eviction_policy || "lru").toUpperCase()} | KV Blocks: ${h.kv_blocks_total} | ${authTxt}`;
       } catch {
         document.getElementById("model-info").textContent = "Server unreachable";
       }
@@ -176,9 +189,13 @@ CHAT_UI_HTML = """<!DOCTYPE html>
       let usage = null;
 
       try {
+        const headers = { "Content-Type": "application/json" };
+        const key = apiKeyInput.value.trim();
+        if (key) headers["Authorization"] = `Bearer ${key}`;
+
         const res = await fetch("/v1/chat/completions", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers,
           body: JSON.stringify({
             messages: history,
             temperature: parseFloat(document.getElementById("temp").value) || 0.0,
@@ -200,7 +217,7 @@ CHAT_UI_HTML = """<!DOCTYPE html>
           const { done, value } = await reader.read();
           if (done) break;
           buffer += decoder.decode(value, { stream: true });
-          const lines = buffer.split("\\n");
+          const lines = buffer.split("\n");
           buffer = lines.pop() || "";
 
           for (const line of lines) {
@@ -230,7 +247,7 @@ CHAT_UI_HTML = """<!DOCTYPE html>
         }
       } catch (err) {
         bodySpan.textContent = `Error: ${err.message}`;
-        history.pop(); // allow retry
+        history.pop();
       } finally {
         busy = false;
         sendBtn.disabled = false;

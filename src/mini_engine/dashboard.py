@@ -1,4 +1,4 @@
-# Cell 1: Self-contained HTML/JS live dashboard for mini-engine v0.3
+# Cell 2: Self-contained HTML/JS live dashboard with Bearer API key support
 
 DASHBOARD_HTML = """<!DOCTYPE html>
 <html lang="en">
@@ -32,8 +32,16 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       margin-bottom: 20px;
       border-bottom: 1px solid var(--border);
       padding-bottom: 14px;
+      gap: 12px;
+      flex-wrap: wrap;
     }
     h1 { font-size: 1.35rem; font-weight: 600; }
+    .right-tools { display: flex; align-items: center; gap: 10px; }
+    .right-tools input {
+      width: 190px; padding: 5px 8px; border-radius: 6px;
+      border: 1px solid var(--border); background: var(--card); color: var(--text);
+      font-size: 0.82rem;
+    }
     .badge {
       font-size: 0.8rem;
       padding: 4px 10px;
@@ -41,6 +49,11 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       background: #064e3b;
       color: var(--green);
       border: 1px solid #059669;
+    }
+    .badge.warn {
+      background: #451a03;
+      color: var(--amber);
+      border-color: #d97706;
     }
     .grid {
       display: grid;
@@ -79,7 +92,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       <h1>mini-engine Live Dashboard</h1>
       <div class="sub" id="model-meta">Loading model metadata...</div>
     </div>
-    <span class="badge" id="status-badge">CONNECTING</span>
+    <div class="right-tools">
+      <input id="api-key" type="password" placeholder="API Key (if auth ON)" />
+      <span class="badge" id="status-badge">CONNECTING</span>
+    </div>
   </header>
 
   <section class="grid">
@@ -106,7 +122,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       <div class="label">KV Cache Blocks</div>
       <div class="value" style="color: var(--purple);" id="kv-occ">0.0%</div>
       <div class="bar-bg"><div class="bar-fill" id="kv-bar" style="width:0%; background:var(--purple);"></div></div>
-      <div class="sub" id="kv-sub">Active: 0 | Cached: 0 | Free: 0</div>
+      <div class="sub" id="kv-sub">Active: 0 | Cached: 0 | Total: 0</div>
     </div>
 
     <div class="card">
@@ -129,6 +145,17 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   </section>
 
   <script>
+    const apiKeyInput = document.getElementById("api-key");
+    const badgeEl = document.getElementById("status-badge");
+    let authPaused = false;
+
+    apiKeyInput.value = localStorage.getItem("mini_engine_api_key") || "";
+    apiKeyInput.addEventListener("input", () => {
+      localStorage.setItem("mini_engine_api_key", apiKeyInput.value.trim());
+      authPaused = false;
+      refresh();
+    });
+
     function renderSparkline(svgId, values, color, fixedMax) {
       const svg = document.getElementById(svgId);
       if (!values.length) { svg.innerHTML = ""; return; }
@@ -143,12 +170,26 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     }
 
     async function refresh() {
+      if (authPaused) return;
       try {
-        const res = await fetch("/metrics");
+        const headers = {};
+        const key = apiKeyInput.value.trim();
+        if (key) headers["Authorization"] = `Bearer ${key}`;
+
+        const res = await fetch("/metrics", { headers });
+        if (res.status === 401) {
+          authPaused = true;
+          badgeEl.textContent = "ENTER API KEY";
+          badgeEl.classList.add("warn");
+          document.getElementById("model-meta").textContent =
+            "Server requires Bearer API key — paste your MINI_ENGINE_API_KEY in the box at top-right.";
+          return;
+        }
         if (!res.ok) throw new Error("HTTP " + res.status);
         const m = await res.json();
 
-        document.getElementById("status-badge").textContent = "LIVE";
+        badgeEl.textContent = "LIVE";
+        badgeEl.classList.remove("warn");
         document.getElementById("model-meta").textContent =
           `Model: ${m.model} | Policy: ${m.eviction_policy.toUpperCase()} | Chunked Prefill: ${m.chunked_prefill_size ?? "off"} | Uptime: ${m.uptime_s}s`;
 
@@ -180,7 +221,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         renderSparkline("chart-tps", hist.map(p => p.decode_tok_per_s), "#38bdf8", null);
         renderSparkline("chart-hit", hist.map(p => p.prefix_cache_hit_rate_pct), "#34d399", 100);
       } catch (err) {
-        document.getElementById("status-badge").textContent = "OFFLINE";
+        badgeEl.textContent = "OFFLINE";
+        badgeEl.classList.add("warn");
       }
     }
 
