@@ -1,6 +1,6 @@
-# Cell 1: Built-in interactive streaming web chat UI with Bearer API key support
+# Built-in interactive streaming web chat UI with Bearer API key support
 
-CHAT_UI_HTML = """<!DOCTYPE html>
+CHAT_UI_HTML = r"""<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
@@ -136,7 +136,6 @@ CHAT_UI_HTML = """<!DOCTYPE html>
     let history = [];
     let busy = false;
 
-    // Load & persist API key in browser localStorage (shared with /dashboard)
     apiKeyInput.value = localStorage.getItem("mini_engine_api_key") || "";
     apiKeyInput.addEventListener("input", () => {
       localStorage.setItem("mini_engine_api_key", apiKeyInput.value.trim());
