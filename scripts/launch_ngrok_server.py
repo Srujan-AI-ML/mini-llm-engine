@@ -1,4 +1,4 @@
-# Cell 5: On-demand HTTPS launch script for Kaggle/Colab -> Antigravity frontend
+# On-demand HTTPS launch script for pyngrok 9.x / ngrok v3 Endpoints
 import argparse
 import os
 import subprocess
@@ -29,7 +29,7 @@ def main() -> None:
 
     ngrok_token = _get_secret("NGROK_AUTHTOKEN")
     api_key = _get_secret("MINI_ENGINE_API_KEY")
-    static_domain = _get_secret("NGROK_DOMAIN")  # Optional free ngrok static domain
+    static_domain = _get_secret("NGROK_DOMAIN")
 
     if not ngrok_token:
         raise RuntimeError(
@@ -46,18 +46,22 @@ def main() -> None:
     if api_key:
         env["MINI_ENGINE_API_KEY"] = api_key
 
-    cmd = ["mini-engine", "serve", "--config", args.config, "--host", "127.0.0.1", "--port", str(args.port)]
+    cmd = [
+        "mini-engine", "serve",
+        "--config", args.config,
+        "--host", "127.0.0.1",
+        "--port", str(args.port),
+    ]
     if args.model:
         cmd.extend(["--model", args.model])
     if args.eviction_policy:
         cmd.extend(["--eviction-policy", args.eviction_policy])
 
-    print(f"Launching server: {' '.join(cmd)}")
+    print(f"Launching server: {' '.join(cmd)}", flush=True)
     proc = subprocess.Popen(cmd, env=env)
 
     tunnel = None
     try:
-        # Wait up to 90s for model weights to load and /health to respond
         health_url = f"http://127.0.0.1:{args.port}/health"
         ready = False
         for _ in range(180):
@@ -75,26 +79,32 @@ def main() -> None:
             raise TimeoutError("Timed out waiting for mini-engine /health endpoint.")
 
         conf.get_default().auth_token = ngrok_token
-        connect_kwargs = {"addr": args.port, "proto": "http", "bind_tls": True}
+        connect_kwargs = {"addr": str(args.port)}
         if static_domain:
-            connect_kwargs["hostname"] = static_domain
+            clean_domain = (
+                static_domain.replace("https://", "")
+                .replace("http://", "")
+                .strip("/")
+            )
+            connect_kwargs["url"] = f"https://{clean_domain}"
+
         tunnel = ngrok.connect(**connect_kwargs)
         public_url = tunnel.public_url
 
-        print("\n" + "=" * 68)
-        print("mini-engine GPU backend is LIVE over HTTPS!")
-        print(f"  Public Base URL : {public_url}")
-        print(f"  Health Endpoint : {public_url}/health")
-        print(f"  OpenAI Chat API : {public_url}/v1/chat/completions")
-        print(f"  Built-in Chat   : {public_url}/chat")
-        print(f"  Live Dashboard  : {public_url}/dashboard")
-        print(f"  Bearer Auth     : {'ENABLED (MINI_ENGINE_API_KEY)' if api_key else 'DISABLED'}")
-        print("=" * 68)
-        print("Press Stop (interrupt cell) when you want to shut down the server.\n")
+        print("\n" + "=" * 68, flush=True)
+        print("mini-engine GPU backend is LIVE over HTTPS!", flush=True)
+        print(f"  Public Base URL : {public_url}", flush=True)
+        print(f"  Health Endpoint : {public_url}/health", flush=True)
+        print(f"  OpenAI Chat API : {public_url}/v1/chat/completions", flush=True)
+        print(f"  Built-in Chat   : {public_url}/chat", flush=True)
+        print(f"  Live Dashboard  : {public_url}/dashboard", flush=True)
+        print(f"  Bearer Auth     : {'ENABLED (MINI_ENGINE_API_KEY)' if api_key else 'DISABLED'}", flush=True)
+        print("=" * 68, flush=True)
+        print("Press Stop (interrupt cell) when you want to shut down the server.\n", flush=True)
 
         proc.wait()
     except KeyboardInterrupt:
-        print("\nShutting down mini-engine and ngrok tunnel...")
+        print("\nShutting down mini-engine and ngrok tunnel...", flush=True)
     finally:
         if tunnel is not None:
             try:
@@ -107,7 +117,7 @@ def main() -> None:
                 proc.wait(timeout=10)
             except subprocess.TimeoutExpired:
                 proc.kill()
-        print("Shutdown complete.")
+        print("Shutdown complete.", flush=True)
 
 
 if __name__ == "__main__":
